@@ -7724,7 +7724,7 @@
         <price t="2025-02-21" v="21725000000"/>
         <price t="2025-02-24" v="21720000000"/>
       </prices>
-      <latest t="2025-02-24" v="21800000000">
+      <latest t="2025-02-24" v="21830000000">
         <high>-1</high>
         <low>-1</low>
         <volume>-1</volume>
@@ -40074,7 +40074,7 @@
         <price t="2025-02-21" v="1881000000"/>
         <price t="2025-02-24" v="1880200000"/>
       </prices>
-      <latest t="2025-02-24" v="1887000000">
+      <latest t="2025-02-24" v="1890200000">
         <high>-1</high>
         <low>-1</low>
         <volume>-1</volume>
@@ -55503,7 +55503,7 @@
     </security>
     <security>
       <uuid>91007a72-82b2-44b4-b7fc-329b95032ce3</uuid>
-      <name>Swisscanto SMI (SPI 20)</name>
+      <name>Swisscanto SMI (SPI 20) (old)</name>
       <currencyCode>CHF</currencyCode>
       <isin>CH0215804714</isin>
       <tickerSymbol>0P00014A6I.SW</tickerSymbol>
@@ -86184,6 +86184,21 @@
       <events/>
       <isRetired>false</isRetired>
       <updatedAt>2025-01-09T14:43:13.265279600Z</updatedAt>
+    </security>
+    <security>
+      <uuid>b71dd288-2d6a-4830-b02b-725caa2b4fcf</uuid>
+      <name>Swisscanto SMI (SPI 20)</name>
+      <currencyCode>CHF</currencyCode>
+      <isin>CH1529090479</isin>
+      <tickerSymbol>0P00021E6N.SW</tickerSymbol>
+      <feed>YAHOO</feed>
+      <prices/>
+      <attributes>
+        <map/>
+      </attributes>
+      <events/>
+      <isRetired>false</isRetired>
+      <updatedAt>2026-12-20T00:00:00Z</updatedAt>
     </security>
   </securities>
   <watchlists/>

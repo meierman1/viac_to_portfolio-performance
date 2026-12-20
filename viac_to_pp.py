@@ -12,6 +12,7 @@ Run  py viac_to_pp.py --help  for all options.
 """
 
 import argparse
+import bisect
 import csv
 import json
 import os
@@ -28,8 +29,14 @@ import pymupdf  # PyMuPDF
 HERE = os.path.dirname(os.path.abspath(__file__))
 ALL_SECURITIES_XML = os.path.join(HERE, 'data', 'pp_all_viac_securities.xml')
 
-CSV_FIELDNAMES = ['Date', 'Type', 'Value', 'Security Name', 'Transaction Currency',
+# PP matches a security by ISIN before it looks at the name, so the ISIN column is
+# what makes renamed funds (and an old and a new fund sharing a name) import right.
+CSV_FIELDNAMES = ['Date', 'Type', 'Value', 'Security Name', 'ISIN', 'Transaction Currency',
                   'Shares', 'Exchange Rate', 'Gross Amount', 'Currency Gross Amount', 'Note']
+
+# VIAC books a fund merger as two zero-amount entries sharing one document number.
+FUSION_OLD = 'FUSION_FONDS_RESET'
+FUSION_NEW = 'FUSION_NEW_FONDS'
 
 # Key of the buffered-only value that write_csvs turns into the two forex columns.
 PENDING_FOREX = '_forex'
@@ -39,6 +46,9 @@ RE_SHARES = re.compile(r'(?:Kauf|Buy|Verkauf|Sell|Achat|Vente|Acquisto|Vendita)\
 RE_FX = re.compile(r'(?:Exchange rate|Umrechnungskurs|Taux de change|Tasso di cambio) '
                    r'([A-Z]{3})/([A-Z]{3}) (\d+\.\d+)\n')
 RE_ISIN = re.compile(r'ISIN.{0,8}([A-Z0-9]{12})', re.DOTALL)
+# A position in a fund merger PDF: share count, fund name, ISIN - the same layout in
+# every language. Shares taken out are negative, shares added positive.
+RE_POSITION = re.compile(r'(-?\d+\.\d+)\n[^\n]+\nISIN:\s*([A-Z]{2}[A-Z0-9]{10})')
 
 
 # --------------------------------------------------------------------- output --
@@ -84,7 +94,7 @@ def enable_ansi():
 
 # ----------------------------------------------------------------- pdf reading --
 class PdfIndex:
-    """Finds and parses the buy/sell PDFs, caching what it read between runs."""
+    """Finds and parses the buy/sell/merger PDFs, caching what it read between runs."""
 
     def __init__(self, folder, out, cache_path=None):
         self.folder = folder
@@ -143,6 +153,35 @@ class PdfIndex:
         }
         return shares, rate, isin, currency
 
+    def lookup_fusion(self, document_number):
+        """Return (old ISIN, shares out, new ISIN, shares in) from a fund merger PDF,
+        or None when there is no such PDF or it cannot be read."""
+        path = self._find_file(document_number)
+        if path is None:
+            return None
+        key = 'fusion:' + document_number
+        stat = os.stat(path)
+        cached = self.cache.get(key)
+        if cached and cached.get('size') == stat.st_size and cached.get('mtime') == int(stat.st_mtime):
+            self.hits += 1
+            return tuple(cached['result']) if cached['result'] else None
+
+        with pymupdf.open(path) as document:
+            text = ''.join(page.get_text() for page in document)
+        positions = [(float(shares), isin) for shares, isin in RE_POSITION.findall(text)]
+        taken = [p for p in positions if p[0] < 0]
+        added = [p for p in positions if p[0] > 0 and taken and p[1] != taken[0][1]]
+        result = None
+        if len(taken) == 1 and len(added) == 1:
+            result = (taken[0][1], -taken[0][0], added[0][1], added[0][0])
+        else:
+            self.out.error('{} ({}): the fund merger PDF exists but its share counts could not '
+                           'be read from it.'.format(document_number, os.path.basename(path)))
+        self.parsed += 1
+        self.cache[key] = {'result': result, 'size': stat.st_size, 'mtime': int(stat.st_mtime),
+                           'file': os.path.basename(path)}
+        return result
+
     def _parse(self, path, document_number):
         shares = ''
         exchange_rate = ''
@@ -175,10 +214,11 @@ class PdfIndex:
 
 # ------------------------------------------------------------ transaction pass --
 class Converter:
-    def __init__(self, pdfs, out, out_dir):
+    def __init__(self, pdfs, out, out_dir, prices=None):
         self.pdfs = pdfs
         self.out = out
         self.out_dir = out_dir
+        self.prices = prices or PriceBook()
         self.securities = {}
         self.missing_pdfs = []
         self.unknown_types = Counter()
@@ -195,28 +235,27 @@ class Converter:
         cancellations = [t for t in transactions if t.get('type') == 'DIVIDEND_CANCELLATION']
         portfolio_rows = []
         account_rows = []
+        oldest_first = transactions[::-1]
+        fusions_done = set()
 
-        for transaction in transactions[::-1]:
+        for index, transaction in enumerate(oldest_first):
             kind = transaction.get('type')
             if kind == 'DIVIDEND_CANCELLATION':
                 continue
             if kind == 'DIVIDEND' and self._is_cancelled(transaction, cancellations):
                 continue
+            if kind in (FUSION_OLD, FUSION_NEW):
+                document = transaction.get('documentNumber')
+                if document not in fusions_done:
+                    fusions_done.add(document)
+                    portfolio_rows.extend(self._fusion(document, oldest_first, index, holding))
+                continue
 
-            row = {
-                'Date': transaction.get('valueDate', ''),
-                'Type': '',
-                'Value': round(abs(transaction.get('amountInChf', 0)), 8),
-                'Security Name': '',
-                'Transaction Currency': 'CHF',
-                'Shares': '',
-                'Exchange Rate': '',
-                'Gross Amount': '',
-                'Currency Gross Amount': '',
-                'Note': '',
-            }
+            row = new_row(transaction.get('valueDate', ''), '',
+                          round(abs(transaction.get('amountInChf', 0)), 8))
 
-            if kind == 'CONTRIBUTION':
+            if kind in ('CONTRIBUTION', 'PURCHASE'):
+                # PURCHASE is a contribution VIAC books for an earlier tax year.
                 row['Type'] = 'Deposit'
             elif kind == 'DIVIDEND':
                 self._dividend(row, transaction)
@@ -241,15 +280,14 @@ class Converter:
 
         self.accounts.append((account_id, portfolio_rows, account_rows))
 
-    def write_csvs(self, rename=None, security_currency=None):
+    def write_csvs(self, security_currency=None):
         """Write the buffered rows.
 
-        rename maps a VIAC security name onto the name the portfolio already uses.
         security_currency maps a VIAC security name onto the currency the security
         has in Portfolio Performance.
         """
-        rename = rename or {}
         security_currency = security_currency or {}
+        isin_of = self.isin_by_name()
         self.written = []
         for account_id, portfolio_rows, account_rows in self.accounts:
             portfolio_path = os.path.join(self.out_dir,
@@ -261,12 +299,18 @@ class Converter:
                     writer = csv.DictWriter(fh, fieldnames=CSV_FIELDNAMES)
                     writer.writeheader()
                     for row in rows:
-                        writer.writerow(self._finish_row(row, rename, security_currency))
+                        writer.writerow(self._finish_row(row, isin_of, security_currency))
             self.written.append((account_id, portfolio_path, len(portfolio_rows),
                                  account_path, len(account_rows)))
 
+    def isin_by_name(self):
+        """VIAC security name -> ISIN, leaving out names VIAC uses for several ISINs."""
+        names = Counter(name for name, _currency in self.securities.values())
+        return {name: isin for isin, (name, _currency) in self.securities.items()
+                if names[name] == 1}
+
     @staticmethod
-    def _finish_row(row, rename, security_currency):
+    def _finish_row(row, isin_of, security_currency):
         """Turn a buffered row into the record that goes into the CSV file."""
         name = row['Security Name']
         forex = row.get(PENDING_FOREX)
@@ -283,8 +327,8 @@ class Converter:
                 row['Gross Amount'] = gross
                 row['Currency Gross Amount'] = currency
 
-        if name in rename:
-            row['Security Name'] = rename[name]
+        if name and not row['ISIN']:
+            row['ISIN'] = isin_of.get(name, '')
         return row
 
     @staticmethod
@@ -333,6 +377,7 @@ class Converter:
             shares, exchange_rate, isin, currency = self.pdfs.lookup(transaction['documentNumber'])
             if isin and isin not in self.securities:
                 self.securities[isin] = (name, currency)
+            row['ISIN'] = isin
             row['Shares'] = shares
             row['Exchange Rate'] = exchange_rate
             self.last_ex_rate[name] = exchange_rate
@@ -372,21 +417,156 @@ class Converter:
         if not (left <= -0.0009 or (left >= 0.0009 and left * price < 5)):
             return None
 
-        dust = {
-            'Date': row['Date'],
-            'Type': 'Delivery (Outbound)',
-            'Value': '0.01',
-            'Security Name': name,
-            'Transaction Currency': 'CHF',
-            'Shares': round(left, 3),
-            'Exchange Rate': row['Exchange Rate'],
-            'Note': 'Virtual transfer during VIAC data import to compensate rounding error',
-        }
+        dust = new_row(row['Date'], 'Delivery (Outbound)', '0.01', name,
+                       'Virtual transfer during VIAC data import to compensate rounding error')
+        dust['ISIN'] = row['ISIN']
+        dust['Shares'] = round(left, 3)
+        dust['Exchange Rate'] = row['Exchange Rate']
         holding[name] = left - dust['Shares']
         if dust['Shares'] < 0:
             dust['Shares'] *= -1
             dust['Type'] = 'Delivery (Inbound)'
         return dust
+
+    def _fusion(self, document, oldest_first, index, holding):
+        """Book a fund merger as the old fund delivered out and the new one delivered in.
+
+        The share counts come from the merger PDF. Without it they are worked out:
+        the old position is known from the trades so far, and a merger keeps the
+        value, so the new count follows from both funds' prices on the merger date
+        (from the price histories, or the first trade of the new fund).
+        """
+        halves = {t.get('type'): t for t in oldest_first
+                  if t.get('documentNumber') == document}
+        old, new = halves.get(FUSION_OLD), halves.get(FUSION_NEW)
+        if old is None or new is None:
+            self.unknown_types['incomplete ' + FUSION_OLD + '/' + FUSION_NEW] += 1
+            return []
+
+        date = old.get('valueDate', '')
+        old_name = old.get('description', '')
+        new_name = new.get('description', '')
+        old_isin = self.isin_by_name().get(old_name, '')
+        shares = round(holding.get(old_name, 0), 3)
+
+        # The first trade of the new fund gives its ISIN, currency and a CHF price.
+        new_isin, new_currency, trade_price = '', '', None
+        for later in oldest_first[index + 1:]:
+            if (later.get('description') == new_name
+                    and later.get('type') in ('TRADE_BUY', 'TRADE_SELL')):
+                try:
+                    later_shares, _rate, new_isin, new_currency = \
+                        self.pdfs.lookup(later['documentNumber'])
+                    if later_shares and float(later_shares):
+                        trade_price = abs(later.get('amountInChf', 0)) / float(later_shares)
+                except (FileNotFoundError, KeyError, ValueError):
+                    pass
+                break
+
+        from_pdf = self.pdfs.lookup_fusion(document)
+        if from_pdf:
+            old_isin, pdf_shares, new_isin, new_shares = from_pdf
+            # The trades add up VIAC's rounded share counts, so the import may hold a
+            # thousandth less or more. Take out what it holds, so nothing is left over.
+            if abs(pdf_shares - shares) > 0.01:
+                self.out.warn('fund merger {} on {}: VIAC took out {} shares of "{}", but the '
+                              'imported trades add up to {}.'.format(document, date, pdf_shares,
+                                                                    old_name, shares))
+            if shares <= 0:
+                shares = pdf_shares
+        if shares <= 0:
+            self.out.warn('fund merger {} on {}: "{}" -> "{}", but no shares of the old fund '
+                          'are held - nothing booked.'.format(document, date, old_name, new_name))
+            return []
+        if new_isin and new_isin not in self.securities:
+            self.securities[new_isin] = (new_name, new_currency)
+
+        old_price_chf = self.last_price.get(old_name)
+        old_quote = self.prices.on(old_isin, date)
+        new_quote = self.prices.on(new_isin, date)
+        old_currency = self.last_curr.get(old_name, '')
+        if old_quote and old_currency in ('', 'CHF'):
+            old_price_chf = old_quote
+
+        exact = bool(from_pdf or (old_quote and new_quote and old_currency == new_currency))
+        if not from_pdf:
+            if exact:
+                new_shares = shares * old_quote / new_quote
+            elif old_price_chf and trade_price:
+                new_shares = shares * old_price_chf / trade_price
+            else:
+                new_shares = None
+        value = round(shares * old_price_chf, 2) if old_price_chf else 0.01
+
+        note = 'Fund merger {} -> {}'.format(old_name, new_name)
+        out_row = new_row(date, 'Delivery (Outbound)', value, old_name, note)
+        out_row['ISIN'] = old_isin
+        out_row['Shares'] = shares
+        out_row['Exchange Rate'] = self.last_ex_rate.get(old_name, '')
+        in_row = new_row(date, 'Delivery (Inbound)', value, new_name, note)
+        in_row['ISIN'] = new_isin
+
+        holding[old_name] = 0
+        if new_shares is None:
+            self.out.error('fund merger {} on {}: no PDF and no price for "{}", so its share '
+                           'count is unknown. Add the PDF {}.pdf, or fill in the Shares of the '
+                           'Delivery (Inbound) on that date by hand.'
+                           .format(document, date, new_name, document))
+            holding[new_name] = holding.get(new_name, 0) + 999999999  # silence the dust check
+        else:
+            in_row['Shares'] = round(new_shares, 3)
+            holding[new_name] = holding.get(new_name, 0) + in_row['Shares']
+            self.last_price[new_name] = value / new_shares
+            if not exact:
+                in_row['Note'] += ' (share count estimated)'
+                self.out.warn('fund merger on {}: {} shares of "{}" became an estimated {} '
+                              'shares of "{}" (from the price of its first trade). Add the PDF '
+                              '{}.pdf for the exact count - viac_capture.js fetches it.'
+                              .format(date, shares, old_name, in_row['Shares'], new_name,
+                                      document))
+        self.last_ex_rate.setdefault(new_name, self.last_ex_rate.get(old_name, ''))
+        self.last_curr.setdefault(new_name, new_currency)
+        return [out_row, in_row]
+
+
+def new_row(date, kind, value, name='', note=''):
+    row = dict.fromkeys(CSV_FIELDNAMES, '')
+    row.update({'Date': date, 'Type': kind, 'Value': value, 'Security Name': name,
+                'Transaction Currency': 'CHF', 'Note': note})
+    return row
+
+
+class PriceBook:
+    """Daily closing prices by ISIN, from the portfolio and from this tool's database."""
+
+    def __init__(self, *roots):
+        self.series = {}
+        for root in roots:
+            if root is None:
+                continue
+            for security in real_securities(root):
+                isin = security.findtext('isin')
+                if not isin or isin in self.series:
+                    continue            # the first root (the portfolio) wins
+                points = sorted((p.get('t'), int(p.get('v')) / 1e8)
+                                for p in security.iterfind('./prices/price'))
+                if points:
+                    self.series[isin] = points
+
+    def on(self, isin, date, max_days=7):
+        """The last price on or before date, if there is one at most max_days old."""
+        points = self.series.get(isin)
+        if not points or not date:
+            return None
+        i = bisect.bisect_right(points, (date, float('inf'))) - 1
+        if i < 0:
+            return None
+        when, price = points[i]
+        try:
+            age = (datetime.strptime(date, '%Y-%m-%d') - datetime.strptime(when, '%Y-%m-%d')).days
+        except ValueError:
+            return None
+        return price if age <= max_days else None
 
 
 # -------------------------------------------------------------- portfolio xml --
@@ -405,16 +585,6 @@ def find_security_by_isin(root, isin):
     return None
 
 
-def names_by_isin(root):
-    out = {}
-    for security in real_securities(root):
-        isin = security.findtext('isin')
-        name = security.findtext('name')
-        if isin and name:
-            out.setdefault(isin, name)
-    return out
-
-
 def currencies_by_isin(root):
     out = {}
     for security in real_securities(root):
@@ -425,7 +595,16 @@ def currencies_by_isin(root):
     return out
 
 
-def build_currency_map(portfolio_root, securities):
+def load_database(out):
+    """This tool's own copy of the VIAC funds, with their price histories."""
+    try:
+        return ET.parse(ALL_SECURITIES_XML).getroot()
+    except (OSError, ET.ParseError) as exc:
+        out.error('could not read {}: {}'.format(ALL_SECURITIES_XML, exc))
+        return None
+
+
+def build_currency_map(portfolio_root, database_root, securities):
     """Map each VIAC security name onto the currency it has in Portfolio Performance.
 
     A fund can trade in USD and still be quoted in CHF, so the currency in the VIAC
@@ -434,12 +613,7 @@ def build_currency_map(portfolio_root, securities):
     hold yet.
     """
     from_portfolio = currencies_by_isin(portfolio_root) if portfolio_root is not None else {}
-    from_database = {}
-    if os.path.isfile(ALL_SECURITIES_XML):
-        try:
-            from_database = currencies_by_isin(ET.parse(ALL_SECURITIES_XML).getroot())
-        except ET.ParseError:
-            pass
+    from_database = currencies_by_isin(database_root) if database_root is not None else {}
 
     currency_of = {}
     for isin, (name, viac_currency) in securities.items():
@@ -449,80 +623,8 @@ def build_currency_map(portfolio_root, securities):
     return currency_of
 
 
-def build_rename_map(existing, securities, out):
-    """Map VIAC's security names onto the names the portfolio already uses.
-
-    Same ISIN means the same instrument, so the safe fix for a fund that has been
-    renamed (the Credit Suisse funds became UBS ones) is to write the name the
-    portfolio already knows into the CSV, leaving the portfolio itself alone.
-    """
-    owners = {}
-    for isin, name in existing.items():
-        owners.setdefault(name, []).append(isin)
-    viac_names = Counter(name for name, _currency in securities.values())
-
-    rename = {}
-    skipped = []
-    for isin, (viac_name, _currency) in sorted(securities.items()):
-        portfolio_name = existing.get(isin)
-        if not portfolio_name or portfolio_name == viac_name:
-            continue
-        if viac_names[viac_name] > 1:
-            skipped.append((isin, viac_name, portfolio_name,
-                            'VIAC uses that name for more than one ISIN'))
-        elif len(owners.get(portfolio_name, [])) > 1:
-            skipped.append((isin, viac_name, portfolio_name,
-                            'your portfolio uses that name for more than one security'))
-        else:
-            rename[viac_name] = portfolio_name
-    return rename, skipped
-
-
-def ask_about_renames(rename, skipped, out, decision):
-    """decision: True = always rename, False = never, None = ask."""
-    if not rename and not skipped:
-        return {}
-
-    if rename:
-        out.info('')
-        out.info('{} securit{} in your portfolio under a different name than VIAC uses:'
-                 .format(len(rename), 'y is' if len(rename) == 1 else 'ies are'))
-        for viac_name, portfolio_name in sorted(rename.items()):
-            out.info('    your portfolio: {}'.format(portfolio_name))
-            out.info('    VIAC:           {}'.format(viac_name))
-        out.info('Same ISIN, so the same fund - renamed by the provider.')
-
-    for isin, viac_name, portfolio_name, why in skipped:
-        out.warn('{} "{}" vs "{}" left alone: {}. Pick it by hand while importing.'
-                 .format(isin, portfolio_name, viac_name, why))
-
-    if not rename:
-        return {}
-
-    if decision is None:
-        decision = True             # nobody to ask: do the useful thing, and say so
-        if sys.stdin is not None and sys.stdin.isatty():
-            try:
-                answer = input("Use your portfolio's names in the CSV files, so the "
-                               "import matches them? [Y/n] ").strip().lower()
-                decision = answer in ('', 'y', 'yes', 'j', 'ja')
-            except EOFError:
-                pass                # no input available after all - keep the default
-            except KeyboardInterrupt:
-                out.info('')
-                decision = False
-
-    if decision:
-        out.good("Using your portfolio's names for {} securit{}."
-                 .format(len(rename), 'y' if len(rename) == 1 else 'ies'))
-        return rename
-
-    out.info("Keeping VIAC's names. You will have to pick those securities by hand "
-             "while importing.")
-    return {}
-
-
-def update_portfolio_xml(portfolio_xml, tree, root, securities, out, backup=True):
+def update_portfolio_xml(portfolio_xml, tree, root, database_root, securities, out,
+                         backup=True):
     """Copy the securities VIAC uses (with their price history) into the PP file."""
     container = root.find('./securities')
     if container is None:
@@ -530,16 +632,16 @@ def update_portfolio_xml(portfolio_xml, tree, root, securities, out, backup=True
                   '(no <securities> element).'.format(portfolio_xml))
         return
 
-    known_root = ET.parse(ALL_SECURITIES_XML).getroot()
-
     added = 0
+    present = 0
     unknown = []
 
     for isin, (name, currency) in sorted(securities.items()):
         if find_security_by_isin(root, isin) is not None:
-            continue                      # already there; naming handled separately
+            present += 1                  # already there; the CSVs match it by ISIN
+            continue
 
-        known = find_security_by_isin(known_root, isin)
+        known = None if database_root is None else find_security_by_isin(database_root, isin)
         if known is None:
             unknown.append((isin, name, currency))
             continue
@@ -558,8 +660,8 @@ def update_portfolio_xml(portfolio_xml, tree, root, securities, out, backup=True
         out.good('  added {} securit{} to {}'.format(added, 'y' if added == 1 else 'ies',
                                                      portfolio_xml))
     else:
-        out.info('  all {} securities already present, {} left untouched'
-                 .format(len(securities), portfolio_xml))
+        out.info('  {} of {} securities already present, {} left untouched'
+                 .format(present, len(securities), portfolio_xml))
 
     for isin, name, currency in unknown:
         out.error('{} "{}" ({}) is not in this tool\'s database. Add it to your securities by hand '
@@ -597,17 +699,14 @@ def parse_args(argv):
     parser.add_argument('-t', '--transactions', default='transactions.json',
                         help='transactions JSON file (default: %(default)s)')
     parser.add_argument('-p', '--pdfs', default='pdfs',
-                        help='folder with the buy/sell PDFs (default: %(default)s)')
+                        help='folder with the buy/sell/merger PDFs (default: %(default)s)')
     parser.add_argument('-x', '--portfolio', default='portfolio.xml',
                         help='Portfolio Performance XML export to add securities to '
                              '(default: %(default)s, skipped when absent)')
     parser.add_argument('-o', '--out', default='out',
                         help='folder for the generated CSV files (default: %(default)s)')
-    parser.add_argument('--rename', dest='rename', action='store_true', default=None,
-                        help='without asking, write the names your portfolio already uses '
-                             'for securities VIAC has since renamed')
-    parser.add_argument('--no-rename', dest='rename', action='store_false',
-                        help="without asking, keep VIAC's names")
+    # No longer needed since the CSVs carry the ISIN; still accepted so old commands work.
+    parser.add_argument('--rename', '--no-rename', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--no-cache', action='store_true',
                         help='re-read every PDF instead of reusing the cached results')
     parser.add_argument('--no-color', action='store_true', help='plain output, no ANSI colours')
@@ -664,39 +763,34 @@ def main(argv=None):
         out.warn('no PDF folder at "{}". Buy and sell rows will be missing their share counts '
                  'and exchange rates.'.format(pdf_folder))
 
-    cache_path = None if args.no_cache else os.path.join(out_dir, '.pdf_cache.json')
-    pdfs = PdfIndex(pdf_folder, out, cache_path)
-    converter = Converter(pdfs, out, out_dir)
-
-    for account_id, transactions in accounts.items():
-        out.info('Portfolio {}: {} transactions'.format(account_id, len(transactions)))
-        converter.process_account(account_id, transactions)
-    pdfs.save_cache()
-
-    # The portfolio is read before the CSVs are written, so securities it already
-    # holds under an older name can be written out under that name and match on
-    # import. Parsed once - these files run to tens of megabytes.
+    # The portfolio and the database are read first: their price histories value
+    # fund mergers. Parsed once - these files run to tens of megabytes.
     portfolio_tree = portfolio_root = None
-    rename = {}
     if os.path.isfile(args.portfolio):
         try:
             portfolio_tree = ET.parse(args.portfolio)
             portfolio_root = portfolio_tree.getroot()
         except ET.ParseError as exc:
             out.error('could not read {}: {}'.format(args.portfolio, exc))
-        else:
-            candidates, skipped = build_rename_map(
-                names_by_isin(portfolio_root), converter.securities, out)
-            rename = ask_about_renames(candidates, skipped, out, args.rename)
+    database_root = load_database(out)
 
-    converter.write_csvs(rename, build_currency_map(portfolio_root, converter.securities))
+    cache_path = None if args.no_cache else os.path.join(out_dir, '.pdf_cache.json')
+    pdfs = PdfIndex(pdf_folder, out, cache_path)
+    converter = Converter(pdfs, out, out_dir, PriceBook(portfolio_root, database_root))
+
+    for account_id, transactions in accounts.items():
+        out.info('Portfolio {}: {} transactions'.format(account_id, len(transactions)))
+        converter.process_account(account_id, transactions)
+    pdfs.save_cache()
+
+    converter.write_csvs(build_currency_map(portfolio_root, database_root, converter.securities))
 
     securities_csv = os.path.join(out_dir, 'securities.csv')
     with open(securities_csv, 'w', newline='') as fh:
         writer = csv.writer(fh)
-        writer.writerow(['ISIN', 'VIAC Name', 'Currency', 'Name Used In CSV'])
+        writer.writerow(['ISIN', 'VIAC Name', 'Currency'])
         for isin, (name, currency) in sorted(converter.securities.items()):
-            writer.writerow([isin, name, currency, rename.get(name, name)])
+            writer.writerow([isin, name, currency])
 
     out.info('')
     out.good('Generated files in {}/'.format(out_dir))
@@ -710,7 +804,7 @@ def main(argv=None):
     out.info('')
     if portfolio_root is not None:
         out.info('Checking the securities in {} ...'.format(args.portfolio))
-        update_portfolio_xml(args.portfolio, portfolio_tree, portfolio_root,
+        update_portfolio_xml(args.portfolio, portfolio_tree, portfolio_root, database_root,
                              converter.securities, out)
     elif os.path.isfile(args.portfolio):
         pass                              # unreadable; already reported above

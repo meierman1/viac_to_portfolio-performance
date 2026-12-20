@@ -20,7 +20,7 @@ have to be in one of those), open the DevTools console (F12), then paste in all 
 
 Then **open one of your portfolios**. That is the whole procedure: the rest
 happens by itself, ending in a `viac_export.zip` containing `transactions.json`
-and one PDF per buy/sell.
+and one PDF per buy, sell and fund merger.
 
 Useful in the console: `viac.status()`, `viac.run()`, `viac.portfolios()`.
 
@@ -52,9 +52,21 @@ py viac_to_pp.py viac_export.zip
 Results land in `out/`. Read the summary: it lists any missing PDFs and skipped
 transaction types. Fix and re-run - parsed PDFs are cached, so it is quick.
 
-If a fund has been renamed since you last imported (the Credit Suisse funds are
-now UBS ones), it offers to write the name your portfolio already uses into the
-CSVs, so the import matches. `--rename` / `--no-rename` decide without asking.
+Every row that names a fund also carries its ISIN, and Portfolio Performance
+matches securities by ISIN before it looks at the name. So funds that have been
+renamed since you last imported (the Credit Suisse funds are now UBS ones) still
+match, and so does an old and a new fund that share a name.
+
+Contributions VIAC books for an earlier tax year (`PURCHASE`) become ordinary
+deposits.
+
+A **fund merger** (VIAC's `FUSION_FONDS_RESET` / `FUSION_NEW_FONDS`) becomes a
+*Delivery (Outbound)* of all shares of the old fund and a *Delivery (Inbound)* of
+the new one, on the merger date and at the same value.
+VIAC's merger PDF gives the exact share counts, and `viac_capture.js` downloads it
+with the buys and sells. Without that PDF the new count is worked out from both
+funds' prices on that date (or the new fund's first trade), the row is marked
+*share count estimated* and the summary asks for the PDF.
 
 | Option | |
 | --- | --- |
@@ -62,7 +74,6 @@ CSVs, so the import matches. `--rename` / `--no-rename` decide without asking.
 | `-p`, `--pdfs` | folder with the PDFs (default `pdfs`) |
 | `-x`, `--portfolio` | PP XML to add securities to (default `portfolio.xml`) |
 | `-o`, `--out` | output folder (default `out`) |
-| `--rename` / `--no-rename` | don't ask about renamed funds |
 | `--no-cache` | re-read every PDF |
 | `--no-color` | plain output |
 
@@ -75,7 +86,7 @@ select the two accounts. Repeat with `out/<id>_AccountTransaction.csv` as
 `Account Transactions`.
 
 Watch for securities being created at the bottom of the preview list - that means
-a name did not match. Right click and replace them with the right entry.
+an ISIN did not match. Right click and replace them with the right entry.
 
 A fund that Portfolio Performance quotes in a foreign currency gets two more
 columns, `Gross Amount` and `Currency Gross Amount`, which hold the dividend in
@@ -87,7 +98,7 @@ Portfolio Performance rejects duplicate transactions.
 
 ## Limitations
 
-- **Unhandled transaction types** (Allocation Segment, Payout, Fusion, Transfer,
+- **Unhandled transaction types** (Allocation Segment, Payout, Transfer,
   Correction, Buy/Sell Cancellation) are skipped with a warning - no test data.
   Send an anonymised `transactions.json` entry and PDF and they can be added.
 - **Funds VIAC no longer offers** may be missing from `data/`, so they get no

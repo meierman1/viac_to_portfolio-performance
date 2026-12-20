@@ -4,11 +4,11 @@
  * Paste this whole file into the DevTools console of https://app.viac.ch while
  * you are logged in.  It never sees your password and nothing leaves the browser
  * tab: it watches the requests the VIAC web app already makes, and then replays
- * the "download document" request once per buy/sell transaction.
+ * the "download document" request once per buy, sell and fund merger.
  *
  * Result: a single viac_export.zip containing
  *     transactions.json
- *     pdfs/<documentNumber>.pdf   (one per buy/sell)
+ *     pdfs/<documentNumber>.pdf   (one per buy/sell/fund merger)
  * which viac_to_pp.py reads directly:   py viac_to_pp.py viac_export.zip
  *
  * Usage:
@@ -256,6 +256,22 @@
   }
 
   // --------------------------------------------------------- the template ---
+  /* Transaction types whose document viac_to_pp.py reads: the share counts are only
+   * in the PDF. Both halves of a fund merger point at the same document. */
+  var DOC_TYPES = ['TRADE_BUY', 'TRADE_SELL', 'FUSION_FONDS_RESET', 'FUSION_NEW_FONDS'];
+
+  function withDocuments() {
+    var out = [];
+    var t = state.payload && state.payload.transactions;
+    if (!t) return out;
+    Object.keys(t).forEach(function (acc) {
+      (t[acc] || []).forEach(function (tx) {
+        if (DOC_TYPES.indexOf(tx.type) !== -1) out.push(tx);
+      });
+    });
+    return out;
+  }
+
   function trades() {
     var out = [];
     var t = state.payload && state.payload.transactions;
@@ -512,7 +528,7 @@
     if (state.running) { warn('a download is already running'); return Promise.resolve(); }
     state.running = true;
     var wanted = [], seen = {};
-    trades().forEach(function (tx) {
+    withDocuments().forEach(function (tx) {
       var v = tx[state.docKey];
       if (v === null || v === undefined) return;
       v = String(v);
@@ -574,9 +590,9 @@
     ids.forEach(function (id) {
       var list = t[id] || [];
       var n = list.filter(function (tx) {
-        return tx.type === 'TRADE_BUY' || tx.type === 'TRADE_SELL';
+        return DOC_TYPES.indexOf(tx.type) !== -1;
       }).length;
-      console.log('   ' + id + ': ' + list.length + ' transactions, ' + n + ' buy/sell');
+      console.log('   ' + id + ': ' + list.length + ' transactions, ' + n + ' with a document');
     });
   }
 
@@ -588,7 +604,7 @@
     console.log('  document URL : ' + (state.template
       ? state.template + '  (field: ' + state.docKey + ')'
       : 'MISSING - open Transactions and click ONE buy or sell entry'));
-    console.log('  buy/sell     : ' + trades().length);
+    console.log('  documents    : ' + withDocuments().length + ' transactions (buy/sell/merger)');
     printPortfolios();
     if (ready()) ok('ready - type   viac.run()');
   }
